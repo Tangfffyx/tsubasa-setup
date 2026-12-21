@@ -118,7 +118,6 @@ install_release() {
   install -m644 "${dir}/deploy/systemd/${unit}" "${UNIT_DIR}/${unit}"
   mkdir -p "$CONF_DIR"
   chmod 755 "$CONF_DIR"
-  INSTALLED_VER="$ver"
 }
 
 # start_service 服务名：设开机自启并（重新）启动，最多等 15 秒
