@@ -13,7 +13,7 @@
 # ============================================================
 set -euo pipefail
 
-SCRIPT_VERSION="1.2.0"
+SCRIPT_VERSION="1.3.0"
 TSUBASA_REPO="AFK-in-RL/tsubasa"
 YAMABIKO_REPO="AFK-in-RL/yamabiko"
 CONF_DIR="/etc/tsubasa"
@@ -21,6 +21,9 @@ BIN_DIR="/usr/local/bin"
 UNIT_DIR="/etc/systemd/system"
 DEFAULT_PORT=15300
 DEFAULT_SOCKS=10808
+PORT_SPAN=64        # 服务端监听的端口数（tsubasa 最多 64 个）
+MIDDLE_PATHS=4      # 中间机器同时开的路径数
+MIDDLE_HOP="10m"    # 中间机器约多久换一次端口（改这里时同步改提示语里的「10 分钟」）
 
 C=$'\033[1;38;5;81m'; G=$'\033[1;38;5;78m'; Y=$'\033[1;38;5;214m'; R=$'\033[1;38;5;203m'
 D=$'\033[38;5;244m'; NC=$'\033[0m'
@@ -298,36 +301,76 @@ show_server_info() {
   fi
   ok "接入信息（复制整行，到国内中间机器上运行本脚本时粘贴）："
   printf '\n    %s%s@%s:%s%s\n\n' "$G" "$pass" "$(host_for "$ip")" "$port" "$NC"
-  warn "请在 VPS 厂商的控制台（安全组 / 防火墙）放行 UDP ${port} 端口。"
+  warn "请在 VPS 厂商的控制台（安全组 / 防火墙）放行 UDP $(port_range "$port") 端口。"
   printf '  %s接入信息里含密码，不要发给别人。%s\n' "$D" "$NC"
+}
+
+# port_range 起始端口：服务端监听的整段端口，如 15300-15363
+port_range() { printf '%s-%s' "$1" $(($1 + PORT_SPAN - 1)); }
+
+# write_server_conf 密码 起始端口：写服务端配置并放行本机防火墙（ufw）
+write_server_conf() {
+  local range
+  range=$(port_range "$2")
+  umask 077
+  cat > "${CONF_DIR}/tun.env" <<EOF
+# 由 tsubasa-setup 写入：tsubasa 服务端（境外出口）
+# 监听一段端口：中间机器会在这段端口里挑丢包最少的连，某个端口被封或限速时自动换
+TSUBASA_PASSWORD=$1
+TSUBASA_FLAGS=-mode server -listen :${range} -tun-addr 10.9.0.1/24 -gateway -fec -obfs -streams
+EOF
+  umask 022
+  chmod 600 "${CONF_DIR}/tun.env"
+  ok "配置已写入 ${CONF_DIR}/tun.env"
+  if command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -q 'Status: active'; then
+    ufw allow "${range/-/:}/udp" >/dev/null && ok "本机防火墙（ufw）已放行 UDP ${range}"
+  fi
 }
 
 server_mode() {
   clear
   title "安装服务端（境外 VPS）"
-  local pass="" port="$DEFAULT_PORT"
-  local tag=""
+  local pass="" port="$DEFAULT_PORT" tag="" newer=0 stale=0 p
   if [ -f "${CONF_DIR}/tun.env" ]; then
+    pass=$(sed -n 's/^TSUBASA_PASSWORD=//p' "${CONF_DIR}/tun.env")
+    port=$(sed -n 's/.*-listen :\([0-9]*\).*/\1/p' "${CONF_DIR}/tun.env")
     if systemctl is-active --quiet tsubasa-tun; then
       ok "本机已安装服务端，正在运行。"
       show_server_info
-      check_update "$TSUBASA_REPO" tsubasa-tun || return 0
+      check_update "$TSUBASA_REPO" tsubasa-tun && newer=1
+      grep -q -- "-listen :${port}-" "${CONF_DIR}/tun.env" || stale=1
+      if [ "$newer" = 0 ] && [ "$stale" = 0 ]; then
+        return 0
+      fi
+      [ "$stale" = 0 ] || say "设置需要更新：改为监听 $(port_range "$port") 共 ${PORT_SPAN} 个端口。"
       printf '  %s两台机器都要更新：先更新服务端，再更新中间机器。%s\n' "$D" "$NC"
-      case "$(ask '是否更新到最新版？（密码和端口不变）[Y/n]: ')" in n|N) return 0 ;; esac
+      case "$(ask '是否更新？（密码不变）[Y/n]: ')" in n|N) return 0 ;; esac
+      if [ "$newer" = 0 ]; then
+        # 只更新设置，不用重新下载
+        step 1 2 "写入配置"
+        write_server_conf "$pass" "$port"
+        step 2 2 "重启服务"
+        start_service tsubasa-tun
+        show_server_info
+        return 0
+      fi
       tag="$LATEST_TAG"
     fi
-    pass=$(sed -n 's/^TSUBASA_PASSWORD=//p' "${CONF_DIR}/tun.env")
-    port=$(sed -n 's/.*-listen :\([0-9]*\).*/\1/p' "${CONF_DIR}/tun.env")
   else
     while :; do
-      port=$(ask "监听端口（UDP，回车默认 ${DEFAULT_PORT}）: " "$DEFAULT_PORT")
-      if ! [[ "$port" =~ ^[0-9]+$ ]] || [ "$port" -lt 1 ] || [ "$port" -gt 65535 ]; then
-        warn "端口无效。"
-      elif port_in_use udp "$port"; then
-        warn "UDP ${port} 已被占用，请换一个。"
-      else
-        break
+      port=$(ask "起始端口（UDP，往后连续占 ${PORT_SPAN} 个，回车默认 ${DEFAULT_PORT}）: " "$DEFAULT_PORT")
+      if ! [[ "$port" =~ ^[0-9]+$ ]] || [ "$port" -lt 1 ] || [ $((port + PORT_SPAN - 1)) -gt 65535 ]; then
+        warn "端口无效（起始端口最大 $((65536 - PORT_SPAN))）。"
+        continue
       fi
+      for ((p = port; p < port + PORT_SPAN; p++)); do
+        port_in_use udp "$p" && break
+      done
+      if [ "$p" -lt $((port + PORT_SPAN)) ]; then
+        warn "UDP ${p} 已被占用，请换一个起始端口。"
+        continue
+      fi
+      break
     done
   fi
   [ -n "$pass" ] || pass=$(new_password)
@@ -343,18 +386,7 @@ server_mode() {
   install_release "$TSUBASA_REPO" tsubasa tsubasa-tun tsubasa-tun.service "$tag"
 
   step 2 3 "写入配置"
-  umask 077
-  cat > "${CONF_DIR}/tun.env" <<EOF
-# 由 tsubasa-setup 写入：tsubasa 服务端（境外出口）
-TSUBASA_PASSWORD=${pass}
-TSUBASA_FLAGS=-mode server -listen :${port} -tun-addr 10.9.0.1/24 -gateway -fec -obfs -streams
-EOF
-  umask 022
-  chmod 600 "${CONF_DIR}/tun.env"
-  ok "配置已写入 ${CONF_DIR}/tun.env"
-  if command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -q 'Status: active'; then
-    ufw allow "${port}/udp" >/dev/null && ok "本机防火墙（ufw）已放行 UDP ${port}"
-  fi
+  write_server_conf "$pass" "$port"
 
   step 3 3 "启动服务"
   start_service tsubasa-tun
@@ -363,11 +395,34 @@ EOF
 
 # ---------- 2. 中间机器 ----------
 
+# write_middle_conf 密码 服务端地址 SOCKS端口：写中间机器配置
+write_middle_conf() {
+  umask 077
+  cat > "${CONF_DIR}/yamabiko.toml" <<EOF
+# 由 tsubasa-setup 写入：tsubasa 客户端（国内中间机器，SOCKS 模式）
+password     = "$1"
+exits        = ["vps=$2"]
+socks-listen = "127.0.0.1:$3"
+paths        = ${MIDDLE_PATHS}   # 同时开几条路径，哪条丢包少就多走哪条
+hop          = "${MIDDLE_HOP}"  # 每隔约这么久换一组新端口重新连，传输不中断
+
+[fec]
+enabled = true
+
+[obfs]
+enabled = true
+EOF
+  umask 022
+  chmod 600 "${CONF_DIR}/yamabiko.toml"
+  ok "配置已写入 ${CONF_DIR}/yamabiko.toml"
+}
+
 middle_mode() {
   clear
   title "安装中间机器（国内）"
-  local info pass hostport host socks="$DEFAULT_SOCKS"
+  local info pass hostport host socks="$DEFAULT_SOCKS" newer=0 stale=0
   if [ -f "${CONF_DIR}/yamabiko.toml" ] && [ -x "${BIN_DIR}/yamabiko" ]; then
+    pass=$(sed -n 's/^password *= *"\([^"]*\)".*/\1/p' "${CONF_DIR}/yamabiko.toml")
     hostport=$(sed -n 's/^exits *= *\["[^=]*=\([^"]*\)"\].*/\1/p' "${CONF_DIR}/yamabiko.toml")
     socks=$(sed -n 's/^socks-listen *= *"[^"]*:\([0-9]*\)".*/\1/p' "${CONF_DIR}/yamabiko.toml")
     host="${hostport%:*}"
@@ -379,12 +434,21 @@ middle_mode() {
     param "服务端" "$hostport"
     param "SOCKS 端口" "$socks"
     printf '\n'
-    if check_update "$YAMABIKO_REPO" yamabiko; then
+    check_update "$YAMABIKO_REPO" yamabiko && newer=1
+    grep -q '^paths' "${CONF_DIR}/yamabiko.toml" || stale=1
+    if [ "$newer" = 1 ] || [ "$stale" = 1 ]; then
+      [ "$stale" = 0 ] || say "设置需要更新：开启 ${MIDDLE_PATHS} 条路径、约每 10 分钟换一次端口。"
       printf '  %s两台机器都要更新：先更新服务端，再更新中间机器。%s\n' "$D" "$NC"
-      case "$(ask '是否更新到最新版？（设置不变）[Y/n]: ')" in n|N) return 0 ;; esac
-      step 1 2 "下载并安装 yamabiko"
-      install_release "$YAMABIKO_REPO" yamabiko yamabiko yamabiko.service "$LATEST_TAG"
-      step 2 2 "重启服务并检查隧道"
+      case "$(ask '是否更新？（服务端和 SOCKS 端口不变）[Y/n]: ')" in n|N) return 0 ;; esac
+      if [ "$newer" = 1 ]; then
+        step 1 3 "下载并安装 yamabiko"
+        install_release "$YAMABIKO_REPO" yamabiko yamabiko yamabiko.service "$LATEST_TAG"
+      else
+        step 1 3 "已是最新版本，只更新设置"
+      fi
+      step 2 3 "写入配置"
+      write_middle_conf "$pass" "$hostport" "$socks"
+      step 3 3 "重启服务并检查隧道"
       start_service yamabiko
     elif ! systemctl is-active --quiet yamabiko; then
       start_service yamabiko
@@ -411,7 +475,7 @@ middle_mode() {
     socks=$(ask "本机 SOCKS 端口（只有本机能用，回车默认 ${DEFAULT_SOCKS}）: " "$DEFAULT_SOCKS")
     if ! [[ "$socks" =~ ^[0-9]+$ ]] || [ "$socks" -lt 1 ] || [ "$socks" -gt 65535 ]; then
       warn "端口无效。"
-    elif port_in_use tcp "$socks" && ! systemctl is-active --quiet yamabiko; then
+    elif port_in_use tcp "$socks"; then
       warn "TCP ${socks} 已被占用，请换一个。"
     else
       break
@@ -422,22 +486,7 @@ middle_mode() {
   install_release "$YAMABIKO_REPO" yamabiko yamabiko yamabiko.service
 
   step 2 3 "写入配置"
-  umask 077
-  cat > "${CONF_DIR}/yamabiko.toml" <<EOF
-# 由 tsubasa-setup 写入：tsubasa 客户端（国内中间机器，SOCKS 模式）
-password     = "${pass}"
-exits        = ["vps=${hostport}"]
-socks-listen = "127.0.0.1:${socks}"
-
-[fec]
-enabled = true
-
-[obfs]
-enabled = true
-EOF
-  umask 022
-  chmod 600 "${CONF_DIR}/yamabiko.toml"
-  ok "配置已写入 ${CONF_DIR}/yamabiko.toml"
+  write_middle_conf "$pass" "$hostport" "$socks"
 
   step 3 3 "启动服务并检查隧道"
   start_service yamabiko
