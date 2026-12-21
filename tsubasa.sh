@@ -13,7 +13,7 @@
 # ============================================================
 set -euo pipefail
 
-SCRIPT_VERSION="1.1.0"
+SCRIPT_VERSION="1.2.0"
 TSUBASA_REPO="AFK-in-RL/tsubasa"
 YAMABIKO_REPO="AFK-in-RL/yamabiko"
 CONF_DIR="/etc/tsubasa"
@@ -33,7 +33,12 @@ ok()   { printf '  %s✓%s %s\n' "$G" "$NC" "$*"; }
 warn() { printf '  %s!%s %s\n' "$Y" "$NC" "$*"; }
 die()  { printf '  %s✗%s %s\n' "$R" "$NC" "$*" >&2; exit 1; }
 step() { printf '\n  %s[%s/%s]%s %s\n' "$C" "$1" "$2" "$NC" "$3"; }
-param(){ printf '  %s%-10s%s %s%s%s\n' "$D" "$1" "$NC" "$C" "$2" "$NC"; }
+# param 标签 内容：标签按显示宽度对齐（中文占 2 格）
+param() {
+  local w
+  w=$(printf '%s' "$1" | wc -L)
+  printf '  %s%s%*s%s%s%s%s\n' "$D" "$1" $((12 - w)) '' "$NC" "$C" "$2" "$NC"
+}
 
 title() {
   local t="$1" w=46 tw left right
@@ -158,10 +163,12 @@ download_github() {
 
 # install_release 仓库 包名 程序 服务文件：下载最新版、校验、安装程序和服务文件
 install_release() {
-  local repo="$1" name="$2" bin="$3" unit="$4" tag ver tmp file base want got dir
-  say "正在查询 ${name} 最新版本..."
-  tag=$(latest_tag "$repo") || true
-  [ -n "$tag" ] || die "查询 ${name} 最新版本失败，请检查服务器能否访问 GitHub。"
+  local repo="$1" name="$2" bin="$3" unit="$4" tag="${5:-}" ver tmp file base want got dir
+  if [ -z "$tag" ]; then
+    say "正在查询 ${name} 最新版本..."
+    tag=$(latest_tag "$repo") || true
+    [ -n "$tag" ] || die "查询 ${name} 最新版本失败，请检查服务器能否访问 GitHub。"
+  fi
   ver="${tag#v}"
   file="${name}-${ver}-linux-${ARCH}.tar.gz"
   base="https://github.com/${repo}/releases/download/${tag}"
@@ -181,6 +188,57 @@ install_release() {
   install -m644 "${dir}/deploy/systemd/${unit}" "${UNIT_DIR}/${unit}"
   mkdir -p "$CONF_DIR"
   chmod 755 "$CONF_DIR"
+}
+
+# installed_ver 程序：本机已装的版本号（没装返回空）
+installed_ver() {
+  [ -x "${BIN_DIR}/$1" ] || return 0
+  "${BIN_DIR}/$1" -version 2>/dev/null | awk '{print $2; exit}' || true
+}
+
+# check_update 仓库 程序：显示已装版本和最新版本。有新版本返回 0（LATEST_TAG 为新版本），
+# 已是最新或查不到返回 1
+check_update() {
+  local cur latest
+  cur=$(installed_ver "$2")
+  say "正在查询最新版本..."
+  LATEST_TAG=$(latest_tag "$1") || true
+  latest="${LATEST_TAG#v}"
+  param "已安装" "${cur:-未知}"
+  if [ -z "$latest" ]; then
+    param "最新版本" "查询失败"
+    warn "查不到最新版本，请检查服务器能否访问 GitHub，稍后再试。"
+    return 1
+  fi
+  param "最新版本" "$latest"
+  if [ "$cur" = "$latest" ]; then
+    ok "已是最新版本，无需更新。"
+    return 1
+  fi
+  return 0
+}
+
+# check_tunnel SOCKS端口 服务端地址：最多等 30 秒，确认能通过隧道上网
+check_tunnel() {
+  local socks="$1" host="$2" i ip=""
+  if ! command -v curl >/dev/null 2>&1; then
+    warn "本机没有 curl，跳过隧道检查。"
+    return 0
+  fi
+  for i in $(seq 1 30); do
+    ip=$(curl -fsS --max-time 5 -x "socks5h://127.0.0.1:${socks}" https://api.ipify.org 2>/dev/null || true)
+    [ -n "$ip" ] && break
+    printf '\r  %s•%s 正在检查隧道...（已等待 %s 秒）' "$C" "$NC" "$i"
+    sleep 1
+  done
+  printf '\r\033[K'
+  if [ -n "$ip" ]; then
+    ok "隧道已打通，出口 IP：${ip}"
+    [ "$ip" = "${host//[\[\]]/}" ] || printf '  %s出口 IP 和服务端地址不同也可能正常（比如服务端有多个 IP）。%s\n' "$D" "$NC"
+  else
+    warn "30 秒内没有打通隧道。请确认服务端在运行、已放行 UDP 端口，"
+    warn "两台机器的 tsubasa 版本一致，并运行 journalctl -u yamabiko -n 50 查看原因。"
+  fi
 }
 
 # start_service 服务名：设开机自启并（重新）启动，最多等 15 秒
@@ -248,11 +306,15 @@ server_mode() {
   clear
   title "安装服务端（境外 VPS）"
   local pass="" port="$DEFAULT_PORT"
+  local tag=""
   if [ -f "${CONF_DIR}/tun.env" ]; then
     if systemctl is-active --quiet tsubasa-tun; then
       ok "本机已安装服务端，正在运行。"
       show_server_info
-      [ "$(ask '是否重新安装并更新到最新版？（密码和端口不变）[y/N]: ')" = y ] || return 0
+      check_update "$TSUBASA_REPO" tsubasa-tun || return 0
+      printf '  %s两台机器都要更新：先更新服务端，再更新中间机器。%s\n' "$D" "$NC"
+      case "$(ask '是否更新到最新版？（密码和端口不变）[Y/n]: ')" in n|N) return 0 ;; esac
+      tag="$LATEST_TAG"
     fi
     pass=$(sed -n 's/^TSUBASA_PASSWORD=//p' "${CONF_DIR}/tun.env")
     port=$(sed -n 's/.*-listen :\([0-9]*\).*/\1/p' "${CONF_DIR}/tun.env")
@@ -278,7 +340,7 @@ server_mode() {
       || die "nftables 安装失败，请手动运行 apt-get install -y nftables 后重试。"
     ok "nftables 已安装"
   fi
-  install_release "$TSUBASA_REPO" tsubasa tsubasa-tun tsubasa-tun.service
+  install_release "$TSUBASA_REPO" tsubasa tsubasa-tun tsubasa-tun.service "$tag"
 
   step 2 3 "写入配置"
   umask 077
@@ -304,8 +366,35 @@ EOF
 middle_mode() {
   clear
   title "安装中间机器（国内）"
+  local info pass hostport host socks="$DEFAULT_SOCKS"
+  if [ -f "${CONF_DIR}/yamabiko.toml" ] && [ -x "${BIN_DIR}/yamabiko" ]; then
+    hostport=$(sed -n 's/^exits *= *\["[^=]*=\([^"]*\)"\].*/\1/p' "${CONF_DIR}/yamabiko.toml")
+    socks=$(sed -n 's/^socks-listen *= *"[^"]*:\([0-9]*\)".*/\1/p' "${CONF_DIR}/yamabiko.toml")
+    host="${hostport%:*}"
+    if systemctl is-active --quiet yamabiko; then
+      ok "本机已安装中间机器，正在运行。"
+    else
+      warn "本机已安装中间机器，但没有在运行。"
+    fi
+    param "服务端" "$hostport"
+    param "SOCKS 端口" "$socks"
+    printf '\n'
+    if check_update "$YAMABIKO_REPO" yamabiko; then
+      printf '  %s两台机器都要更新：先更新服务端，再更新中间机器。%s\n' "$D" "$NC"
+      case "$(ask '是否更新到最新版？（设置不变）[Y/n]: ')" in n|N) return 0 ;; esac
+      step 1 2 "下载并安装 yamabiko"
+      install_release "$YAMABIKO_REPO" yamabiko yamabiko yamabiko.service "$LATEST_TAG"
+      step 2 2 "重启服务并检查隧道"
+      start_service yamabiko
+    elif ! systemctl is-active --quiet yamabiko; then
+      start_service yamabiko
+    fi
+    check_tunnel "$socks" "$host"
+    param "che 对接串" "socks5://127.0.0.1:${socks}"
+    printf '\n  %s要换服务端或端口，请先选「3. 卸载」，再重新安装。%s\n' "$D" "$NC"
+    return 0
+  fi
   printf '  %s说明：先在境外 VPS 上运行本脚本选「1. 服务端」，复制它显示的接入信息。%s\n\n' "$D" "$NC"
-  local info pass hostport host socks="$DEFAULT_SOCKS" i ip=""
   while :; do
     info=$(ask "粘贴接入信息（格式 密码@IP:端口，回车返回）: ")
     info="${info//[[:space:]]/}"
@@ -352,24 +441,7 @@ EOF
 
   step 3 3 "启动服务并检查隧道"
   start_service yamabiko
-  if command -v curl >/dev/null 2>&1; then
-    for i in $(seq 1 30); do
-      ip=$(curl -fsS --max-time 5 -x "socks5h://127.0.0.1:${socks}" https://api.ipify.org 2>/dev/null || true)
-      [ -n "$ip" ] && break
-      printf '\r  %s•%s 正在检查隧道...（已等待 %s 秒）' "$C" "$NC" "$i"
-      sleep 1
-    done
-    printf '\r%*s\r' 60 ''
-    if [ -n "$ip" ]; then
-      ok "隧道已打通，出口 IP：${ip}"
-      [ "$ip" = "${host//[\[\]]/}" ] || printf '  %s出口 IP 和服务端地址不同也可能正常（比如服务端有多个 IP）。%s\n' "$D" "$NC"
-    else
-      warn "30 秒内没有打通隧道。请确认服务端在运行、已放行 UDP 端口，"
-      warn "并运行 journalctl -u yamabiko -n 50 查看原因。"
-    fi
-  else
-    warn "本机没有 curl，跳过隧道检查。"
-  fi
+  check_tunnel "$socks" "$host"
 
   printf '\n'
   ok "接下来在 che 里接上隧道："
