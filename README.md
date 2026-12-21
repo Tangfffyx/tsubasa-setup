@@ -42,5 +42,5 @@ wget -qO- https://raw.githubusercontent.com/Tangfffyx/tsubasa-setup/main/tsubasa
 - 本脚本只从 tsubasa / yamabiko 官方发布页下载并校验，不转发它们的程序。
 - 只支持 Debian / Ubuntu，CPU 为 amd64 或 arm64。
 - 一台服务端对接一台中间机器。
-- 国内机器访问 GitHub 慢、下载失败时，可在境外机器下载安装包后用 `scp` 传过来。
+- 国内机器访问 GitHub 慢时，下载超过 30 秒会提示填写 GitHub 加速地址；本机 che 里设过加速地址的会直接沿用。安装包走加速，校验值始终直连 GitHub，拿不到就取消安装。
 - 线路本身不怎么丢包时，tsubasa 基本没有提升，反而会多用一点带宽补包。

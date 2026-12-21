@@ -13,7 +13,7 @@
 # ============================================================
 set -euo pipefail
 
-SCRIPT_VERSION="1.0.0"
+SCRIPT_VERSION="1.1.0"
 TSUBASA_REPO="AFK-in-RL/tsubasa"
 YAMABIKO_REPO="AFK-in-RL/yamabiko"
 CONF_DIR="/etc/tsubasa"
@@ -93,6 +93,69 @@ latest_tag() { # latest_tag 仓库
     | sed -n 's/.*"tag_name": *"\([^"]*\)".*/\1/p' | head -n1
 }
 
+# ---------- 下载加速 ----------
+# 国内机器访问 GitHub 慢时，安装包走加速地址（加在 GitHub 地址前面）；校验值始终直连。
+# 本机装了 che 并设过加速地址时直接沿用。
+MIRROR=""
+
+normalize_mirror() {
+  local m="${1//[[:space:]]/}"
+  case "$m" in http://*|https://*) ;; *) return 1 ;; esac
+  case "$m" in */) ;; *) m="$m/" ;; esac
+  printf '%s' "$m"
+}
+
+# fetch_wait 地址 文件 名称 秒数：后台下载并显示已等待时间；秒数为 0 时不限时，超时返回 2
+fetch_wait() {
+  local pid i=0
+  fetch "$1" "$2" 2>/dev/null &
+  pid=$!
+  while kill -0 "$pid" 2>/dev/null; do
+    if [ "$4" -gt 0 ] && [ "$i" -ge "$4" ]; then
+      kill "$pid" 2>/dev/null || true
+      wait "$pid" 2>/dev/null || true
+      printf '\r\033[K'
+      return 2
+    fi
+    printf '\r  %s•%s 正在下载 %s... 已等待 %s 秒' "$C" "$NC" "$3" "$i"
+    sleep 1
+    i=$((i + 1))
+  done
+  printf '\r\033[K'
+  wait "$pid"
+}
+
+# download_github 地址 文件 名称：设了加速地址就走加速；没设时直连，30 秒没下完就问加速地址
+download_github() {
+  local input
+  if [ -z "$MIRROR" ]; then
+    MIRROR=$(sed -n 's/.*"mirror": *"\([^"]*\)".*/\1/p' /etc/che/state.json 2>/dev/null | head -n1 || true)
+  fi
+  if [ -n "$MIRROR" ]; then
+    fetch_wait "${MIRROR}$1" "$2" "$3" 0 || die "通过加速地址下载失败，可换个加速地址后重试。"
+    ok "${3} 下载完成"
+    return 0
+  fi
+  if fetch_wait "$1" "$2" "$3" 30; then
+    ok "${3} 下载完成"
+    return 0
+  fi
+  warn "从 GitHub 下载太慢或连不上。"
+  while :; do
+    input=$(ask "请输入 GitHub 加速地址（回车继续直连）: ")
+    [ -n "$input" ] || break
+    MIRROR=$(normalize_mirror "$input") && break
+    MIRROR=""
+    warn "加速地址应以 http:// 或 https:// 开头。"
+  done
+  if [ -n "$MIRROR" ]; then
+    fetch_wait "${MIRROR}$1" "$2" "$3" 0 || die "通过加速地址下载失败，可换个加速地址后重试。"
+  else
+    fetch_wait "$1" "$2" "$3" 0 || die "下载失败，请检查服务器网络后重试。"
+  fi
+  ok "${3} 下载完成"
+}
+
 # install_release 仓库 包名 程序 服务文件：下载最新版、校验、安装程序和服务文件
 install_release() {
   local repo="$1" name="$2" bin="$3" unit="$4" tag ver tmp file base want got dir
@@ -104,10 +167,10 @@ install_release() {
   base="https://github.com/${repo}/releases/download/${tag}"
   TMPD=$(mktemp -d)
   tmp="$TMPD"
-  say "正在下载 ${file}..."
-  fetch "${base}/${file}" "${tmp}/${file}" \
-    || die "下载失败。国内机器访问 GitHub 慢时，可在境外机器下载 ${base}/${file} 后用 scp 传过来再重试。"
-  fetch "${base}/SHA256SUMS-${ver}" "${tmp}/sums" || die "校验文件下载失败，请稍后重试。"
+  download_github "${base}/${file}" "${tmp}/${file}" "$file"
+  # 校验值始终直连 GitHub，加速服务没法掉包
+  fetch "${base}/SHA256SUMS-${ver}" "${tmp}/sums" \
+    || die "连不上 GitHub，无法核对下载的文件是否完整、可信，为安全起见已取消。"
   want=$(awk -v f="$file" '{n=$2; sub(/^\*/, "", n)} n == f {print $1; exit}' "${tmp}/sums")
   got=$(sha256sum "${tmp}/${file}" | awk '{print $1}')
   [ -n "$want" ] && [ "$want" = "$got" ] || die "安装包校验不通过，可能已损坏，已取消安装。"
