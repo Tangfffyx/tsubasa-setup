@@ -4,8 +4,8 @@
 #   wget -qO- https://raw.githubusercontent.com/Tangfffyx/tsubasa-setup/main/tsubasa.sh | bash
 #
 #   1. 服务端（境外 VPS）：安装 tsubasa-tun，作为隧道出口
-#   2. 中间机器（国内）：安装 yamabiko（SOCKS 模式），在本机开一个 SOCKS 端口，
-#      把它作为落地机粘贴到 che「中转管理」即可
+#   2. 中间机器（国内）：安装 yamabiko（SOCKS 模式），可同时连多台境外机，
+#      每台对应本机一个 SOCKS 端口，把它作为落地机粘贴到 che「中转管理」即可
 #   3. 卸载
 #
 # 只从 tsubasa / yamabiko 官方发布页下载并校验，不转发别人的程序。
@@ -13,10 +13,11 @@
 # ============================================================
 set -euo pipefail
 
-SCRIPT_VERSION="1.3.0"
+SCRIPT_VERSION="1.4.0"
 TSUBASA_REPO="AFK-in-RL/tsubasa"
 YAMABIKO_REPO="AFK-in-RL/yamabiko"
 CONF_DIR="/etc/tsubasa"
+MID_DIR="${CONF_DIR}/middle"   # 中间机器：每台境外机一个 <SOCKS 端口>.toml，对应服务 yamabiko@<SOCKS 端口>
 BIN_DIR="/usr/local/bin"
 UNIT_DIR="/etc/systemd/system"
 DEFAULT_PORT=15300
@@ -43,6 +44,13 @@ param() {
   printf '  %s%s%*s%s%s%s%s\n' "$D" "$1" $((12 - w)) '' "$NC" "$C" "$2" "$NC"
 }
 
+# pad 内容 宽度：按显示宽度右侧补空格
+pad() {
+  local w
+  w=$(printf '%s' "$1" | wc -L)
+  printf '%s%*s' "$1" $(( $2 > w ? $2 - w : 0 )) ''
+}
+
 title() {
   local t="$1" w=46 tw left right
   tw=$(printf '%s' "$t" | wc -L)
@@ -51,6 +59,8 @@ title() {
   printf '  \033[48;5;24m\033[1;97m%*s%s%*s\033[0m\n' "$left" '' "$t" "$right" ''
   printf '  \033[48;5;24m%*s\033[0m\n\n' "$w" ''
 }
+
+pause() { ask "按回车返回: " >/dev/null; }
 
 # 通过管道运行时，标准输入是脚本本身，交互输入改从终端读
 ask() {
@@ -221,7 +231,7 @@ check_update() {
   return 0
 }
 
-# check_tunnel SOCKS端口 服务端地址：最多等 30 秒，确认能通过隧道上网
+# check_tunnel SOCKS端口 境外机地址：最多等 30 秒，确认能通过隧道上网
 check_tunnel() {
   local socks="$1" host="$2" i ip=""
   if ! command -v curl >/dev/null 2>&1; then
@@ -237,10 +247,10 @@ check_tunnel() {
   printf '\r\033[K'
   if [ -n "$ip" ]; then
     ok "隧道已打通，出口 IP：${ip}"
-    [ "$ip" = "${host//[\[\]]/}" ] || printf '  %s出口 IP 和服务端地址不同也可能正常（比如服务端有多个 IP）。%s\n' "$D" "$NC"
+    [ "$ip" = "${host//[\[\]]/}" ] || printf '  %s出口 IP 和境外机地址不同也可能正常（比如境外机有多个 IP）。%s\n' "$D" "$NC"
   else
-    warn "30 秒内没有打通隧道。请确认服务端在运行、已放行 UDP 端口，"
-    warn "两台机器的 tsubasa 版本一致，并运行 journalctl -u yamabiko -n 50 查看原因。"
+    warn "30 秒内没有打通隧道。请确认境外机的服务端在运行、已放行 UDP 端口，"
+    warn "两边版本一致，并运行 journalctl -u yamabiko@${socks} -n 50 查看原因。"
   fi
 }
 
@@ -343,7 +353,7 @@ server_mode() {
         return 0
       fi
       [ "$stale" = 0 ] || say "设置需要更新：改为监听 $(port_range "$port") 共 ${PORT_SPAN} 个端口。"
-      printf '  %s两台机器都要更新：先更新服务端，再更新中间机器。%s\n' "$D" "$NC"
+      printf '  %s请先更新所有境外机，再更新中间机器；新旧版本可能连不通。%s\n' "$D" "$NC"
       case "$(ask '是否更新？（密码不变）[Y/n]: ')" in n|N) return 0 ;; esac
       if [ "$newer" = 0 ]; then
         # 只更新设置，不用重新下载
@@ -395,14 +405,37 @@ server_mode() {
 
 # ---------- 2. 中间机器 ----------
 
-# write_middle_conf 密码 服务端地址 SOCKS端口：写中间机器配置
+# mid_ports：已连接的境外机对应的 SOCKS 端口，每行一个
+mid_ports() {
+  local f
+  for f in "$MID_DIR"/*.toml; do
+    if [ -f "$f" ]; then basename "$f" .toml; fi
+  done | sort -n
+}
+
+mid_name() { sed -n 's/^# 名称：//p' "${MID_DIR}/$1.toml"; }
+mid_pass() { sed -n 's/^password *= *"\([^"]*\)".*/\1/p' "${MID_DIR}/$1.toml"; }
+mid_addr() { sed -n 's/^exits *= *\["[^=]*=\([^"]*\)"\].*/\1/p' "${MID_DIR}/$1.toml"; }
+
+mid_name_used() {
+  local p
+  for p in $(mid_ports); do
+    if [ "$(mid_name "$p")" = "$1" ]; then return 0; fi
+  done
+  return 1
+}
+
+# write_middle_conf 名称 密码 境外机地址 SOCKS端口：写一台境外机的连接配置
 write_middle_conf() {
+  local f="${MID_DIR}/$4.toml"
+  mkdir -p "$MID_DIR"
   umask 077
-  cat > "${CONF_DIR}/yamabiko.toml" <<EOF
+  cat > "$f" <<EOF
 # 由 tsubasa-setup 写入：tsubasa 客户端（国内中间机器，SOCKS 模式）
-password     = "$1"
-exits        = ["vps=$2"]
-socks-listen = "127.0.0.1:$3"
+# 名称：$1
+password     = "$2"
+exits        = ["vps=$3"]
+socks-listen = "127.0.0.1:$4"
 paths        = ${MIDDLE_PATHS}   # 同时开几条路径，哪条丢包少就多走哪条
 hop          = "${MIDDLE_HOP}"  # 每隔约这么久换一组新端口重新连，传输不中断
 
@@ -413,91 +446,198 @@ enabled = true
 enabled = true
 EOF
   umask 022
-  chmod 600 "${CONF_DIR}/yamabiko.toml"
-  ok "配置已写入 ${CONF_DIR}/yamabiko.toml"
+  chmod 600 "$f"
 }
 
-middle_mode() {
-  clear
-  title "安装中间机器（国内）"
-  local info pass hostport host socks="$DEFAULT_SOCKS" newer=0 stale=0
-  if [ -f "${CONF_DIR}/yamabiko.toml" ] && [ -x "${BIN_DIR}/yamabiko" ]; then
-    pass=$(sed -n 's/^password *= *"\([^"]*\)".*/\1/p' "${CONF_DIR}/yamabiko.toml")
-    hostport=$(sed -n 's/^exits *= *\["[^=]*=\([^"]*\)"\].*/\1/p' "${CONF_DIR}/yamabiko.toml")
-    socks=$(sed -n 's/^socks-listen *= *"[^"]*:\([0-9]*\)".*/\1/p' "${CONF_DIR}/yamabiko.toml")
-    host="${hostport%:*}"
-    if systemctl is-active --quiet yamabiko; then
-      ok "本机已安装中间机器，正在运行。"
+# install_yamabiko [版本]：安装 yamabiko，并把官方服务文件改成可同时跑多份的模板
+install_yamabiko() {
+  install_release "$YAMABIKO_REPO" yamabiko yamabiko yamabiko.service "${1:-}"
+  sed -e "s#^Description=.*#Description=yamabiko（tsubasa 客户端，SOCKS 端口 %i）#" \
+      -e "s#${CONF_DIR}/yamabiko\.toml#${MID_DIR}/%i.toml#g" \
+      "${UNIT_DIR}/yamabiko.service" > "${UNIT_DIR}/yamabiko@.service"
+  rm -f "${UNIT_DIR:?}/yamabiko.service"
+  grep -q "^ExecStart=.*${MID_DIR}/%i.toml" "${UNIT_DIR}/yamabiko@.service" \
+    || die "yamabiko 的服务文件格式变了，脚本需要更新，已停止。"
+}
+
+# show_middles：列出已连接的境外机（编号、名称、地址、SOCKS 端口、状态）
+show_middles() {
+  local p i=0 n a w1=4 w2=4 w state
+  for p in $(mid_ports); do
+    w=$(mid_name "$p" | wc -L); if [ "$w" -gt "$w1" ]; then w1=$w; fi
+    w=$(mid_addr "$p" | wc -L); if [ "$w" -gt "$w2" ]; then w2=$w; fi
+  done
+  printf '  %s    %s  %s  %s  状态%s\n' "$D" "$(pad 名称 "$w1")" "$(pad 地址 "$w2")" "$(pad 'SOCKS 端口' 10)" "$NC"
+  for p in $(mid_ports); do
+    i=$((i + 1))
+    n=$(mid_name "$p"); a=$(mid_addr "$p")
+    if systemctl is-active --quiet "yamabiko@${p}"; then
+      state="${G}● 运行中${NC}"
     else
-      warn "本机已安装中间机器，但没有在运行。"
+      state="${R}○ 未运行${NC}"
     fi
-    param "服务端" "$hostport"
-    param "SOCKS 端口" "$socks"
-    printf '\n'
-    check_update "$YAMABIKO_REPO" yamabiko && newer=1
-    grep -q '^paths' "${CONF_DIR}/yamabiko.toml" || stale=1
-    if [ "$newer" = 1 ] || [ "$stale" = 1 ]; then
-      [ "$stale" = 0 ] || say "设置需要更新：开启 ${MIDDLE_PATHS} 条路径、约每 10 分钟换一次端口。"
-      printf '  %s两台机器都要更新：先更新服务端，再更新中间机器。%s\n' "$D" "$NC"
-      case "$(ask '是否更新？（服务端和 SOCKS 端口不变）[Y/n]: ')" in n|N) return 0 ;; esac
-      if [ "$newer" = 1 ]; then
-        step 1 3 "下载并安装 yamabiko"
-        install_release "$YAMABIKO_REPO" yamabiko yamabiko yamabiko.service "$LATEST_TAG"
-      else
-        step 1 3 "已是最新版本，只更新设置"
-      fi
-      step 2 3 "写入配置"
-      write_middle_conf "$pass" "$hostport" "$socks"
-      step 3 3 "重启服务并检查隧道"
-      start_service yamabiko
-    elif ! systemctl is-active --quiet yamabiko; then
-      start_service yamabiko
-    fi
-    check_tunnel "$socks" "$host"
-    param "che 对接串" "socks5://127.0.0.1:${socks}"
-    printf '\n  %s要换服务端或端口，请先选「3. 卸载」，再重新安装。%s\n' "$D" "$NC"
-    return 0
-  fi
-  printf '  %s说明：先在境外 VPS 上运行本脚本选「1. 服务端」，复制它显示的接入信息。%s\n\n' "$D" "$NC"
+    printf '  %s%2d.%s %s  %s  %s%s%s  %s\n' "$C" "$i" "$NC" "$(pad "$n" "$w1")" "$(pad "$a" "$w2")" "$C" "$(pad "$p" 10)" "$NC" "$state"
+  done
+}
+
+add_middle() {
+  local info pass hostport name socks p def="$DEFAULT_SOCKS" n=1
+  printf '\n  %s先在境外机上运行本脚本选「1. 服务端」，复制它显示的接入信息。%s\n\n' "$D" "$NC"
   while :; do
     info=$(ask "粘贴接入信息（格式 密码@IP:端口，回车返回）: ")
     info="${info//[[:space:]]/}"
     [ -n "$info" ] || return 0
     pass="${info%%@*}"
     hostport="${info#*@}"
-    if [ "$pass" != "$info" ] && [ -n "$pass" ] && [[ "$hostport" =~ ^(\[[0-9A-Fa-f:]+\]|[^:]+):[0-9]+$ ]]; then
+    if [ "$pass" = "$info" ] || ! [[ "$pass" =~ ^[A-Za-z0-9._~+/=-]+$ ]] \
+      || ! [[ "$hostport" =~ ^(\[[0-9A-Fa-f:]+\]|[A-Za-z0-9.-]+):[0-9]+$ ]]; then
+      warn "接入信息格式不对，应为 密码@IP:端口。"
+      continue
+    fi
+    for p in $(mid_ports); do
+      if [ "$(mid_addr "$p")" = "$hostport" ]; then
+        warn "这台境外机已经连接过了（$(mid_name "$p")，SOCKS 端口 ${p}）。"
+        continue 2
+      fi
+    done
+    break
+  done
+
+  while mid_name_used "境外机${n}"; do n=$((n + 1)); done
+  while :; do
+    name=$(ask "名称（如 美国，回车默认 境外机${n}）: " "境外机${n}")
+    if [[ "$name" =~ [[:space:]@/:\"\'] ]] || [[ "$name" == *-to-* ]]; then
+      warn "名称不能包含空格、@ / : 引号或 -to-。"
+    elif mid_name_used "$name"; then
+      warn "名称 ${name} 已被使用，请换一个。"
+    else
       break
     fi
-    warn "接入信息格式不对，应为 密码@IP:端口。"
   done
-  host="${hostport%:*}"
+
+  while [ -f "${MID_DIR}/${def}.toml" ] || port_in_use tcp "$def"; do def=$((def + 1)); done
   while :; do
-    socks=$(ask "本机 SOCKS 端口（只有本机能用，回车默认 ${DEFAULT_SOCKS}）: " "$DEFAULT_SOCKS")
-    if ! [[ "$socks" =~ ^[0-9]+$ ]] || [ "$socks" -lt 1 ] || [ "$socks" -gt 65535 ]; then
+    socks=$(ask "本机 SOCKS 端口（只有本机能用，回车默认 ${def}）: " "$def")
+    if ! [[ "$socks" =~ ^[1-9][0-9]{0,4}$ ]] || [ "$socks" -gt 65535 ]; then
       warn "端口无效。"
-    elif port_in_use tcp "$socks"; then
+    elif [ -f "${MID_DIR}/${socks}.toml" ] || port_in_use tcp "$socks"; then
       warn "TCP ${socks} 已被占用，请换一个。"
     else
       break
     fi
   done
 
-  step 1 3 "下载并安装 yamabiko"
-  install_release "$YAMABIKO_REPO" yamabiko yamabiko yamabiko.service
+  step 1 3 "安装 yamabiko"
+  if [ -x "${BIN_DIR}/yamabiko" ] && [ -f "${UNIT_DIR}/yamabiko@.service" ]; then
+    ok "已安装（$(installed_ver yamabiko)），直接使用"
+  else
+    install_yamabiko
+  fi
 
   step 2 3 "写入配置"
-  write_middle_conf "$pass" "$hostport" "$socks"
+  write_middle_conf "$name" "$pass" "$hostport" "$socks"
+  ok "配置已写入 ${MID_DIR}/${socks}.toml"
 
   step 3 3 "启动服务并检查隧道"
-  start_service yamabiko
-  check_tunnel "$socks" "$host"
+  start_service "yamabiko@${socks}"
+  check_tunnel "$socks" "${hostport%:*}"
 
   printf '\n'
   ok "接下来在 che 里接上隧道："
   printf '    1. 运行 che →「3. 中转管理」→「1. 本机作为中转机」，选一个节点（推荐 SS2022 或 AnyTLS）\n'
-  printf '    2. 落地标识填 tsubasa（或其他好认的名字）\n'
+  printf '    2. 落地标识填 %s%s%s\n' "$G" "$name" "$NC"
   printf '    3. 对接串粘贴：%s%s%s\n' "$G" "socks5://127.0.0.1:${socks}" "$NC"
   printf '    4. 到「导出配置」把这个中转节点导入 QX\n'
+  pause
+}
+
+delete_middle() {
+  local ports v p name
+  mapfile -t ports < <(mid_ports)
+  v=$(ask "请输入要删除的编号（回车返回）: ")
+  [ -n "$v" ] || return 0
+  if ! [[ "$v" =~ ^[1-9][0-9]{0,2}$ ]] || [ "$v" -gt "${#ports[@]}" ]; then
+    warn "无效输入：${v}"
+    pause
+    return 0
+  fi
+  p="${ports[$((v - 1))]}"
+  name=$(mid_name "$p")
+  case "$(ask "确认删除 ${name}（SOCKS 端口 ${p}）？[y/N]: ")" in y|Y) ;; *) return 0 ;; esac
+  systemctl disable --now "yamabiko@${p}" >/dev/null 2>&1 || true
+  rm -f "${MID_DIR:?}/${p:?}.toml"
+  ok "已删除 ${name}，其他境外机不受影响。"
+  warn "如果在 che 里加过它的中转，记得到「中转管理」里删掉。"
+  pause
+}
+
+# update_middle 版本：更新程序和全部连接的设置，再逐台检查隧道
+update_middle() {
+  local p a
+  warn "请先把上面的境外机都更新到 ${1#v}，没更新的可能会连不上。"
+  case "$(ask '境外机都更新好了，现在更新中间机器？[y/N]: ')" in y|Y) ;; *) return 0 ;; esac
+  step 1 3 "下载并安装 yamabiko"
+  install_yamabiko "$1"
+  step 2 3 "更新配置"
+  for p in $(mid_ports); do
+    write_middle_conf "$(mid_name "$p")" "$(mid_pass "$p")" "$(mid_addr "$p")" "$p"
+  done
+  ok "密码、地址、SOCKS 端口不变，che 和手机里不用改"
+  step 3 3 "重启服务并检查隧道"
+  for p in $(mid_ports); do
+    a=$(mid_addr "$p")
+    printf '\n  %s%s%s\n' "$C" "$(mid_name "$p")" "$NC"
+    start_service "yamabiko@${p}"
+    check_tunnel "$p" "${a%:*}"
+  done
+  pause
+}
+
+middle_mode() {
+  local cur newer="" checked=0
+  if [ -f "${CONF_DIR}/yamabiko.toml" ]; then
+    clear
+    title "中间机器（国内）"
+    warn "本机的中间机器是旧版脚本装的，只能连一台境外机。"
+    say "请先选「3. 卸载」，再回到这里重新添加。SOCKS 端口仍用原来的，che 和手机里就不用改。"
+    return 0
+  fi
+  while :; do
+    clear
+    title "中间机器（国内）"
+    if [ -z "$(mid_ports)" ]; then
+      add_middle
+      # 没添加（直接回车）就退出，否则显示列表
+      [ -n "$(mid_ports)" ] || return 0
+      continue
+    fi
+    if [ "$checked" = 0 ]; then
+      checked=1
+      if check_update "$YAMABIKO_REPO" yamabiko; then newer="$LATEST_TAG"; fi
+    else
+      cur=$(installed_ver yamabiko)
+      param "已安装" "${cur:-未知}"
+      if [ "$cur" = "${newer#v}" ]; then newer=""; fi
+      if [ -n "$newer" ]; then param "最新版本" "${newer#v}"; fi
+    fi
+    printf '\n'
+    show_middles
+    printf '\n  %s1.%s 添加境外机\n' "$C" "$NC"
+    printf '  %s2.%s 删除境外机\n' "$R" "$NC"
+    if [ -n "$newer" ]; then printf '  %s3.%s 更新到 %s\n' "$C" "$NC" "${newer#v}"; fi
+    printf '  %s0. 退出%s\n\n' "$D" "$NC"
+    case "$(ask '请选择操作（回车退出）: ')" in
+      1)
+        if [ -n "$newer" ]; then
+          warn "中间机器还是旧版，新装的境外机可能连不上，建议先选 3 更新。"
+        fi
+        add_middle ;;
+      2) delete_middle ;;
+      3) if [ -n "$newer" ]; then update_middle "$newer"; fi ;;
+      ''|0|q|Q) return 0 ;;
+      *) ;;
+    esac
+  done
 }
 
 # ---------- 3. 卸载 ----------
@@ -505,13 +645,16 @@ middle_mode() {
 uninstall_mode() {
   clear
   title "卸载"
-  local found=0 svc
-  for svc in tsubasa-tun yamabiko; do
+  local found=0 svc p
+  for svc in tsubasa-tun yamabiko yamabiko@; do
     [ -f "${UNIT_DIR}/${svc}.service" ] && found=1
   done
   [ "$found" = 1 ] || [ -d "$CONF_DIR" ] || { ok "本机没有安装，无需卸载。"; return 0; }
   warn "将停止并删除 tsubasa 服务端、yamabiko 及其配置（${CONF_DIR}）。"
   [ "$(ask '确认卸载？[y/N]: ')" = y ] || return 0
+  for p in $(mid_ports); do
+    systemctl disable --now "yamabiko@${p}" >/dev/null 2>&1 || true
+  done
   for svc in tsubasa-tun yamabiko; do
     if [ -f "${UNIT_DIR}/${svc}.service" ]; then
       systemctl stop "$svc" >/dev/null 2>&1 || true
@@ -519,6 +662,7 @@ uninstall_mode() {
       rm -f "${UNIT_DIR}/${svc}.service"
     fi
   done
+  rm -f "${UNIT_DIR:?}/yamabiko@.service"
   systemctl daemon-reload
   rm -f "${BIN_DIR}/tsubasa-tun" "${BIN_DIR}/yamabiko"
   rm -rf "$CONF_DIR"
